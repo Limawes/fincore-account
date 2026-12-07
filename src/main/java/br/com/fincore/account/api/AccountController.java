@@ -4,6 +4,7 @@ import br.com.fincore.account.application.AccountService;
 import br.com.fincore.account.domain.Account;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -51,5 +52,23 @@ public class AccountController {
                                    @PathVariable UUID accountId) {
         Account account = service.findForCustomer(accountId, customerId);
         return BalanceResponse.from(account);
+    }
+
+    @PostMapping("/{accountId}/debit")
+    public ResponseEntity<MovementResponse> debit(@PathVariable UUID accountId,
+                                                   @Valid @RequestBody MovementRequest request) {
+        MovementResponse response = service.debit(accountId, request);
+        return "REJECTED".equals(response.status())
+                ? ResponseEntity.unprocessableEntity().body(response)
+                : ResponseEntity.ok(response);
+    }
+
+    @PostMapping("/{accountId}/credit")
+    public ResponseEntity<MovementResponse> credit(@PathVariable UUID accountId,
+                                                    @Valid @RequestBody MovementRequest request) {
+        MovementResponse response = service.credit(accountId, request);
+        return "REJECTED".equals(response.status())
+                ? ResponseEntity.unprocessableEntity().body(response)
+                : ResponseEntity.ok(response);
     }
 }

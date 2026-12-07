@@ -30,6 +30,10 @@ audience, and expiry are validated.
 - `GET /api/v1/accounts/{accountId}` reads an account owned by the Customer.
 - `GET /api/v1/accounts/{accountId}/balance` returns persisted balance and
   currency values.
+- `POST /api/v1/accounts/{accountId}/debit` applies a service-authenticated,
+  idempotent debit. `POST /api/v1/accounts/{accountId}/credit` applies the
+  corresponding credit command. Both require a bearer JWT with role `SERVICE`
+  and a JSON body containing `commandId`, `amount`, and `currency`.
 
 Only ACTIVE accounts are marked eligible for financial operations. Account
 state changes and financial operations are outside this API slice. There is no

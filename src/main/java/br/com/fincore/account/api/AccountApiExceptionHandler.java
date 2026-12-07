@@ -1,6 +1,8 @@
 package br.com.fincore.account.api;
 
 import br.com.fincore.account.domain.AccountNotFoundException;
+import br.com.fincore.account.domain.CommandConflictException;
+import br.com.fincore.account.domain.MovementRejectedException;
 import br.com.fincore.account.domain.UnsupportedCurrencyException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
@@ -26,6 +28,22 @@ public class AccountApiExceptionHandler {
     ResponseEntity<ApiError> duplicateAccount(DataIntegrityViolationException exception) {
         return ResponseEntity.status(HttpStatus.CONFLICT)
                 .body(new ApiError("An account already exists for this currency"));
+    }
+
+    @ExceptionHandler(CommandConflictException.class)
+    ResponseEntity<ApiError> commandConflict(CommandConflictException exception) {
+        return ResponseEntity.status(HttpStatus.CONFLICT)
+                .body(new ApiError("Command ID reused with a different payload"));
+    }
+
+    @ExceptionHandler(MovementRejectedException.class)
+    ResponseEntity<MovementError> movementRejected(MovementRejectedException exception) {
+        return ResponseEntity.unprocessableEntity()
+                .body(new MovementError("REJECTED", exception.getReason(),
+                        exception.getBalance()));
+    }
+
+    public record MovementError(String status, String reason, java.math.BigDecimal balance) {
     }
 
     public record ApiError(String error) {

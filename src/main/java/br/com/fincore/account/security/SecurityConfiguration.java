@@ -26,7 +26,10 @@ public class SecurityConfiguration {
                     response.setContentType("application/json");
                     response.getWriter().write("{\"error\":\"Authentication required\"}");
                 }))
-                .authorizeHttpRequests(authorize -> authorize.anyRequest().authenticated())
+                .authorizeHttpRequests(authorize -> authorize
+                        .requestMatchers("/api/v1/accounts/*/debit", "/api/v1/accounts/*/credit")
+                        .hasRole("SERVICE")
+                        .anyRequest().authenticated())
                 .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class)
                 .build();
     }

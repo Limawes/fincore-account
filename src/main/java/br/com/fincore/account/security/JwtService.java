@@ -23,20 +23,30 @@ public class JwtService {
         this.audience = audience;
     }
 
-    public UUID validateAndGetCustomerId(String token) {
+    public AuthenticationResult validate(String token) {
         try {
             DecodedJWT jwt = JWT.require(algorithm)
                     .withIssuer(issuer)
                     .withAudience(audience)
                     .build()
                     .verify(token);
-            if (jwt.getSubject() == null || jwt.getSubject().isBlank()
-                    || !"USER".equals(jwt.getClaim("role").asString())) {
+            if (jwt.getSubject() == null || jwt.getSubject().isBlank()) {
                 return null;
             }
-            return UUID.fromString(jwt.getClaim("customerId").asString());
+            String role = jwt.getClaim("role").asString();
+            if ("SERVICE".equals(role)) {
+                return new AuthenticationResult(null, "SERVICE");
+            }
+            if (!"USER".equals(role)) {
+                return null;
+            }
+            return new AuthenticationResult(
+                    UUID.fromString(jwt.getClaim("customerId").asString()), "USER");
         } catch (Exception exception) {
             return null;
         }
+    }
+
+    public record AuthenticationResult(UUID customerId, String role) {
     }
 }

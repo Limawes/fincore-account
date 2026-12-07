@@ -27,6 +27,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -67,6 +71,7 @@ class AccountApiIntegrationTest {
 
     @BeforeEach
     void clearAccounts() {
+        jdbcTemplate.update("DELETE FROM account_commands");
         jdbcTemplate.update("DELETE FROM accounts");
     }
 
@@ -171,6 +176,188 @@ class AccountApiIntegrationTest {
     }
 
     @Test
+    void debitsAnActiveAccountAndRejectsInsufficientBalanceWithoutChangingIt() throws Exception {
+        JsonNode created = objectMapper.readTree(send("POST", "/api/v1/accounts",
+                "{\"currency\":\"BRL\"}", CUSTOMER_ID).body());
+        UUID accountId = UUID.fromString(created.get("id").asText());
+        new AccountBalanceFixture(jdbcTemplate)
+                .setInitialBalance(accountId, new BigDecimal("100.0000"));
+
+        UUID commandId = UUID.randomUUID();
+        HttpResponse<String> success = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + commandId
+                        + "\",\"amount\":\"40.0000\",\"currency\":\"BRL\"}");
+        assertEquals(200, success.statusCode());
+        JsonNode applied = objectMapper.readTree(success.body());
+        assertEquals("APPLIED", applied.get("status").asText());
+        assertEquals(0, new BigDecimal("60.0000").compareTo(applied.get("balance").decimalValue()));
+
+        HttpResponse<String> retry = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + commandId
+                        + "\",\"amount\":\"40.0000\",\"currency\":\"BRL\"}");
+        assertEquals(200, retry.statusCode());
+        assertEquals(success.body(), retry.body());
+
+        HttpResponse<String> rejected = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + UUID.randomUUID()
+                        + "\",\"amount\":\"61.0000\",\"currency\":\"BRL\"}");
+        assertEquals(422, rejected.statusCode());
+        UUID rejectedCommandId = UUID.randomUUID();
+        HttpResponse<String> rejectedFirst = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + rejectedCommandId
+                        + "\",\"amount\":\"61.0000\",\"currency\":\"BRL\"}");
+        assertEquals(422, rejectedFirst.statusCode());
+        HttpResponse<String> rejectedRetry = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + rejectedCommandId
+                        + "\",\"amount\":\"61.0000\",\"currency\":\"BRL\"}");
+        assertEquals(422, rejectedRetry.statusCode());
+        assertEquals(rejectedFirst.body(), rejectedRetry.body());
+
+        HttpResponse<String> balance = send("GET",
+                "/api/v1/accounts/" + accountId + "/balance", null, CUSTOMER_ID);
+        JsonNode persisted = objectMapper.readTree(balance.body());
+        assertEquals(0, new BigDecimal("60.0000").compareTo(persisted.get("balance").decimalValue()));
+    }
+
+    @Test
+    void creditsAndRejectsReusedCommandIdWithDifferentPayload() throws Exception {
+        JsonNode created = objectMapper.readTree(send("POST", "/api/v1/accounts",
+                "{\"currency\":\"BRL\"}", CUSTOMER_ID).body());
+        UUID accountId = UUID.fromString(created.get("id").asText());
+        UUID commandId = UUID.randomUUID();
+
+        HttpResponse<String> credit = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/credit",
+                "{\"commandId\":\"" + commandId
+                        + "\",\"amount\":\"25.5000\",\"currency\":\"BRL\"}");
+        assertEquals(200, credit.statusCode());
+        JsonNode applied = objectMapper.readTree(credit.body());
+        assertEquals("APPLIED", applied.get("status").asText());
+        assertEquals(0, new BigDecimal("25.5000").compareTo(applied.get("balance").decimalValue()));
+
+        HttpResponse<String> retry = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/credit",
+                "{\"commandId\":\"" + commandId
+                        + "\",\"amount\":\"25.5000\",\"currency\":\"BRL\"}");
+        assertEquals(200, retry.statusCode());
+        assertEquals(credit.body(), retry.body());
+
+        HttpResponse<String> conflict = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/credit",
+                "{\"commandId\":\"" + commandId
+                        + "\",\"amount\":\"26.5000\",\"currency\":\"BRL\"}");
+        assertEquals(409, conflict.statusCode());
+    }
+
+    @Test
+    void rejectsInactiveCurrencyMismatchAndInvalidPrecisionWithoutChangingBalance() throws Exception {
+        JsonNode created = objectMapper.readTree(send("POST", "/api/v1/accounts",
+                "{\"currency\":\"BRL\"}", CUSTOMER_ID).body());
+        UUID accountId = UUID.fromString(created.get("id").asText());
+        new AccountBalanceFixture(jdbcTemplate)
+                .setInitialBalance(accountId, new BigDecimal("100.0000"));
+
+        HttpResponse<String> mismatch = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + UUID.randomUUID()
+                        + "\",\"amount\":\"10.0000\",\"currency\":\"USD\"}");
+        assertEquals(422, mismatch.statusCode());
+
+        HttpResponse<String> invalidPrecision = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + UUID.randomUUID()
+                        + "\",\"amount\":\"10.00001\",\"currency\":\"BRL\"}");
+        assertEquals(422, invalidPrecision.statusCode());
+
+        jdbcTemplate.update("UPDATE accounts SET status = 'BLOCKED' WHERE id = ?", accountId);
+        HttpResponse<String> inactive = sendService("POST",
+                "/api/v1/accounts/" + accountId + "/debit",
+                "{\"commandId\":\"" + UUID.randomUUID()
+                        + "\",\"amount\":\"10.0000\",\"currency\":\"BRL\"}");
+        assertEquals(422, inactive.statusCode());
+
+        JsonNode balance = objectMapper.readTree(send("GET",
+                "/api/v1/accounts/" + accountId + "/balance", null, CUSTOMER_ID).body());
+        assertEquals(0, new BigDecimal("100.0000").compareTo(balance.get("balance").decimalValue()));
+    }
+
+    @Test
+    void concurrentDebitsCannotOverdrawAnAccount() throws Exception {
+        JsonNode created = objectMapper.readTree(send("POST", "/api/v1/accounts",
+                "{\"currency\":\"BRL\"}", CUSTOMER_ID).body());
+        UUID accountId = UUID.fromString(created.get("id").asText());
+        new AccountBalanceFixture(jdbcTemplate)
+                .setInitialBalance(accountId, new BigDecimal("50.0000"));
+
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        try {
+            List<Callable<Integer>> requests = new ArrayList<>();
+            for (int index = 0; index < 10; index++) {
+                requests.add(() -> sendService("POST",
+                        "/api/v1/accounts/" + accountId + "/debit",
+                        "{\"commandId\":\"" + UUID.randomUUID()
+                                + "\",\"amount\":\"10.0000\",\"currency\":\"BRL\"}")
+                        .statusCode());
+            }
+            List<Future<Integer>> futures = executor.invokeAll(requests);
+            int successCount = 0;
+            for (Future<Integer> future : futures) {
+                if (future.get() == 200) {
+                    successCount++;
+                }
+            }
+            assertEquals(5, successCount);
+        } finally {
+            executor.shutdown();
+        }
+
+        JsonNode balance = objectMapper.readTree(send("GET",
+                "/api/v1/accounts/" + accountId + "/balance", null, CUSTOMER_ID).body());
+        assertEquals(0, new BigDecimal("0.0000").compareTo(balance.get("balance").decimalValue()));
+    }
+
+    @Test
+    void concurrentRetriesOfTheSameCommandApplyTheBalanceEffectOnce() throws Exception {
+        JsonNode created = objectMapper.readTree(send("POST", "/api/v1/accounts",
+                "{\"currency\":\"BRL\"}", CUSTOMER_ID).body());
+        UUID accountId = UUID.fromString(created.get("id").asText());
+        new AccountBalanceFixture(jdbcTemplate)
+                .setInitialBalance(accountId, new BigDecimal("50.0000"));
+        UUID commandId = UUID.randomUUID();
+
+        ExecutorService executor = Executors.newFixedThreadPool(8);
+        try {
+            Callable<Integer> request = () -> sendService("POST",
+                    "/api/v1/accounts/" + accountId + "/debit",
+                    "{\"commandId\":\"" + commandId
+                            + "\",\"amount\":\"10.0000\",\"currency\":\"BRL\"}")
+                    .statusCode();
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (int index = 0; index < 8; index++) {
+                futures.add(executor.submit(request));
+            }
+            int successCount = 0;
+            for (Future<Integer> future : futures) {
+                if (future.get() == 200) {
+                    successCount++;
+                }
+            }
+            assertEquals(8, successCount);
+        } finally {
+            executor.shutdown();
+        }
+
+        JsonNode balance = objectMapper.readTree(send("GET",
+                "/api/v1/accounts/" + accountId + "/balance", null, CUSTOMER_ID).body());
+        assertEquals(0, new BigDecimal("40.0000").compareTo(balance.get("balance").decimalValue()));
+    }
+
+    @Test
     void rejectsExpiredAndWrongAudienceTokens() throws Exception {
         String expired = token(CUSTOMER_ID, "fincore-api", Instant.now().minus(1, ChronoUnit.MINUTES));
         String wrongAudience = token(CUSTOMER_ID, "another-api", Instant.now().plus(1, ChronoUnit.HOURS));
@@ -188,6 +375,17 @@ class AccountApiIntegrationTest {
     private HttpResponse<String> send(String method, String path, String body,
                                       UUID customerId) throws Exception {
         return sendWithToken(method, path, body, token(customerId));
+    }
+
+    private HttpResponse<String> sendService(String method, String path, String body) throws Exception {
+        String token = JWT.create()
+                .withIssuer("api-fincore")
+                .withAudience("fincore-api")
+                .withSubject("integration-test-service")
+                .withClaim("role", "SERVICE")
+                .withExpiresAt(Instant.now().plus(1, ChronoUnit.HOURS))
+                .sign(Algorithm.HMAC256(JWT_SECRET));
+        return sendWithToken(method, path, body, token);
     }
 
     private HttpResponse<String> sendWithToken(String method, String path, String body,

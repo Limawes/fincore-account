@@ -28,12 +28,15 @@ public class JwtAuthenticationFilter extends OncePerRequestFilter {
                                     FilterChain filterChain) throws ServletException, IOException {
         String header = request.getHeader("Authorization");
         if (header != null && header.startsWith("Bearer ")) {
-            UUID customerId = jwtService.validateAndGetCustomerId(header.substring(7).trim());
-            if (customerId == null) {
+            JwtService.AuthenticationResult result =
+                    jwtService.validate(header.substring(7).trim());
+            if (result == null) {
                 SecurityContextHolder.clearContext();
             } else {
                 var authentication = new UsernamePasswordAuthenticationToken(
-                        customerId, null, List.of());
+                        result.customerId() == null ? "service" : result.customerId(),
+                        null,
+                        List.of(() -> "ROLE_" + result.role()));
                 authentication.setDetails(new WebAuthenticationDetailsSource().buildDetails(request));
                 SecurityContextHolder.getContext().setAuthentication(authentication);
             }
